@@ -187,8 +187,8 @@ bilibili_download_access_mode = local_file
 2. 从纯文本和 QQ JSON 卡片中提取受支持平台 URL（只认作品页，正则统一放在 `parsers/patterns.py`）；卡片优先读取真实跳转字段
 3. 先检查白名单、私聊开关，再落同链接防抖记录
 4. 依次让各平台解析器判定能否处理，并按配置做失败重试；失败会撤销防抖记录，用户重发可重试
-5. 解析器返回 `ParsedItem`（含标题/作者/视频/图集/评论等）
-6. 主流程根据配置组装合并转发的 `Node` 列表
+5. 解析器返回 `ParsedItem`（含标题/作者/视频/图集/实况动图/评论等）；对于抖音 `slides` 实况动图作品，会自动通过桌面 SSR 提取各段实况 MP4 并由 `ffmpeg` 转为循环 GIF 发送
+6. 主流程根据配置组装合并转发的 `Node` 列表；在 QQ（`aiocqhttp`）平台下，即使关闭了 `use_forward_message`，多图/多动图（超过 1 张）也会自动打包为合并转发，避免刷屏
 7. 通过 `event.chain_result([Comp.Nodes(...)])` 发出，或降级为普通消息
 
 ## 🧪 测试
