@@ -308,7 +308,11 @@ class ShareForwardPlugin(Star):
             return
         platform_name = event.get_platform_name() or ""
         use_forward = self.config.get("use_forward_message", True)
-        if platform_name == "aiocqhttp" and use_forward:
+        is_multi_images = (
+            item.item_type == "images"
+            and len(self._limit_images(item.live_videos or item.images)) > 1
+        )
+        if platform_name == "aiocqhttp" and (use_forward or is_multi_images):
             async for chain in self._send_forward(event, item):
                 yield chain
         else:
@@ -389,9 +393,33 @@ class ShareForwardPlugin(Star):
                 nodes, bot_uin, bot_name, section_title, _desc_text(item)
             )
 
-        # 3) 图片内容
+        # 3) 图片内容（支持实况动图 MP4 转 GIF）
         if cover_sent:
-            if item.item_type == "images" and item.images:
+            if item.item_type == "images" and item.live_videos:
+                _append_section(nodes, bot_uin, bot_name, "🖼️ 动图内容")
+                live_urls = self._limit_images(item.live_videos)
+                fallback_imgs = self._limit_images(item.images) if item.images else []
+                gif_b64_list = await self._convert_live_videos_to_gifs(
+                    live_urls, referer=item.video_referer or "https://www.douyin.com/"
+                )
+                for idx, b64 in enumerate(gif_b64_list, 1):
+                    if b64:
+                        img_comp = Comp.Image.fromBase64(b64)
+                    elif idx - 1 < len(fallback_imgs):
+                        img_comp = Comp.Image.fromURL(fallback_imgs[idx - 1])
+                    else:
+                        continue
+                    nodes.append(
+                        Comp.Node(
+                            uin=bot_uin,
+                            name=bot_name,
+                            content=[
+                                Comp.Plain(f"动图 {idx}/{len(live_urls)}"),
+                                img_comp,
+                            ],
+                        )
+                    )
+            elif item.item_type == "images" and item.images:
                 _append_section(nodes, bot_uin, bot_name, "🖼️ 图片内容")
                 images = self._limit_images(item.images)
                 for idx, img in enumerate(images, 1):
@@ -555,7 +583,18 @@ class ShareForwardPlugin(Star):
                 yield event.plain_result(self._format_desc_block(item))
 
             if cover_sent:
-                if item.item_type == "images":
+                if item.item_type == "images" and item.live_videos:
+                    live_urls = self._limit_images(item.live_videos)
+                    fallback_imgs = self._limit_images(item.images) if item.images else []
+                    gif_b64_list = await self._convert_live_videos_to_gifs(
+                        live_urls, referer=item.video_referer or "https://www.douyin.com/"
+                    )
+                    for idx, b64 in enumerate(gif_b64_list):
+                        if b64:
+                            await event.send(MessageChain([Comp.Image.fromBase64(b64)]))
+                        elif idx < len(fallback_imgs):
+                            await event.send(MessageChain([Comp.Image.fromURL(fallback_imgs[idx])]))
+                elif item.item_type == "images":
                     for img in self._limit_images(item.images):
                         await event.send(MessageChain([Comp.Image.fromURL(img)]))
                 elif item.cover:
@@ -804,6 +843,66 @@ class ShareForwardPlugin(Star):
         if max_images <= 0:
             return images
         return images[:max_images]
+
+    async def _mp4_url_to_gif_base64(self, mp4_url: str, referer: str = "https://www.douyin.com/") -> str:
+        """下载实况 MP4 并通过 ffmpeg 转为动图 GIF（返回 base64 字符串）。"""
+        import base64 as _b64
+        import tempfile as _tf
+        from pathlib import Path as _Path
+
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            ),
+            "Referer": referer,
+        }
+        tmp_dir = _Path(_tf.mkdtemp(prefix="sf_live_"))
+        mp4_path = tmp_dir / "clip.mp4"
+        gif_path = tmp_dir / "clip.gif"
+        try:
+            resp = await self._http.get(mp4_url, headers=headers, follow_redirects=True)
+            if resp.status_code not in (200, 206) or not resp.content:
+                return ""
+            mp4_path.write_bytes(resp.content)
+            vf = (
+                "fps=12,scale='min(480,iw)':-1:flags=lanczos,"
+                "split[s0][s1];[s0]palettegen=max_colors=128:stats_mode=diff[p];"
+                "[s1][p]paletteuse=dither=bayer:bayer_scale=3"
+            )
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-y", "-i", str(mp4_path),
+                "-vf", vf, "-loop", "0", str(gif_path),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(proc.wait(), timeout=20)
+            if proc.returncode == 0 and gif_path.exists() and gif_path.stat().st_size > 0:
+                return _b64.b64encode(gif_path.read_bytes()).decode("ascii")
+            return ""
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[share_forward] 实况 MP4 转 GIF 失败: {e}")
+            return ""
+        finally:
+            for p in (mp4_path, gif_path):
+                try:
+                    if p.exists():
+                        p.unlink()
+                except Exception:
+                    pass
+            try:
+                tmp_dir.rmdir()
+            except Exception:
+                pass
+
+    async def _convert_live_videos_to_gifs(self, urls: list[str], referer: str) -> list[str]:
+        sem = asyncio.Semaphore(3)
+
+        async def _one(u: str) -> str:
+            async with sem:
+                return await self._mp4_url_to_gif_base64(u, referer=referer)
+
+        return list(await asyncio.gather(*(_one(u) for u in urls)))
 
     async def _build_video_component(
         self,

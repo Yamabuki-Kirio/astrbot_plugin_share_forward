@@ -128,7 +128,7 @@ class DouyinParser(BaseParser):
         if cover_list:
             item.cover = cover_list[0]
 
-        # 图集
+        # 图集（含实况动图）
         images = detail.get("images") or []
         for img in images:
             if not isinstance(img, dict):
@@ -137,9 +137,26 @@ class DouyinParser(BaseParser):
             if ulist:
                 # 优先 https，并取最后一个（一般是无水印高清）
                 item.images.append(ulist[-1])
+            img_video = img.get("video")
+            if isinstance(img_video, dict):
+                pa_urls = (img_video.get("play_addr") or {}).get("url_list") or []
+                if pa_urls:
+                    item.live_videos.append(pa_urls[0])
+
+        # 若为抖音 slides 实况图集但移动端接口未下发 img.video，则用 Playwright 抓桌面 SSR 里的实况 MP4
+        is_slides = (
+            "/share/slides/" in final_url
+            or "is_slides=1" in final_url
+            or bool(detail.get("is_slides"))
+        )
+        if item.images and not item.live_videos and is_slides:
+            live_urls = await self._fetch_slides_live_videos(aweme_id)
+            if live_urls:
+                item.live_videos = live_urls
+                item.video_referer = "https://www.douyin.com/"
 
         # 类型判定
-        if item.images:
+        if item.images or item.live_videos:
             item.item_type = "images"
         elif item.video_url:
             item.item_type = "video"
@@ -231,6 +248,46 @@ class DouyinParser(BaseParser):
         except Exception as e:  # noqa: BLE001
             self.logger.debug(f"[douyin] 视频地址验证失败: {type(e).__name__}")
         return False
+
+    async def _fetch_slides_live_videos(self, aweme_id: str) -> list[str]:
+        """使用 Playwright 获取桌面端 /note/{aweme_id} SSR 中的实况 MP4 列表。"""
+        try:
+            from playwright.async_api import async_playwright
+        except Exception:
+            return []
+        try:
+            async with async_playwright() as p:
+                browser = await p.chromium.launch(
+                    headless=True,
+                    args=["--no-sandbox", "--disable-blink-features=AutomationControlled"],
+                )
+                try:
+                    ctx = await browser.new_context(
+                        user_agent=_HEADERS_DESKTOP["User-Agent"],
+                        locale="zh-CN",
+                    )
+                    page = await ctx.new_page()
+                    await page.goto(
+                        f"https://www.douyin.com/note/{aweme_id}",
+                        wait_until="domcontentloaded",
+                        timeout=15000,
+                    )
+                    await page.wait_for_timeout(1200)
+                    raw = await page.content()
+                finally:
+                    await browser.close()
+            text = unquote(raw).replace(r"\u002F", "/").replace(r"\u0026", "&").replace(r"\/", "/")
+            urls = re.findall(r"""https?://[^"'\\\s<>]+?mime_type=video_mp4[^"'\\\s<>]*""", text)
+            seen: dict[str, str] = {}
+            for u in urls:
+                m = re.search(r"tos-cn-ve-[^/]+/([^/?]+)", u)
+                key = m.group(1) if m else u
+                if key not in seen:
+                    seen[key] = u
+            return list(seen.values())
+        except Exception as e:  # noqa: BLE001
+            self.logger.warning(f"[share_forward] 抖音实况 MP4 提取失败 aweme_id={aweme_id}: {e}")
+            return []
 
     async def _fetch_detail_from(
         self, page_url: str, headers: Optional[dict] = None

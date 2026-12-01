@@ -34,6 +34,7 @@ class ParsedItem:
     desc: str = ""
     cover: str = ""             # 单张封面 URL
     images: List[str] = field(default_factory=list)  # 图集
+    live_videos: List[str] = field(default_factory=list)  # 实况动图 MP4 列表
     video_url: str = ""         # 无水印视频直链
     video_referer: str = ""     # 下载视频时所需 Referer
     comments: List[Dict[str, str]] = field(default_factory=list)
