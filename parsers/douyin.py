@@ -272,8 +272,15 @@ class DouyinParser(BaseParser):
                         wait_until="domcontentloaded",
                         timeout=15000,
                     )
-                    await page.wait_for_timeout(1200)
-                    raw = await page.content()
+                    raw = ""
+                    for _ in range(20):
+                        await page.wait_for_timeout(400)
+                        try:
+                            raw = await page.content()
+                        except Exception:
+                            continue
+                        if len(raw) > 50000 and ("video_mp4" in raw or "video_mp4" in unquote(raw)):
+                            break
                 finally:
                     await browser.close()
             text = unquote(raw).replace(r"\u002F", "/").replace(r"\u0026", "&").replace(r"\/", "/")
